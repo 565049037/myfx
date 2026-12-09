@@ -2,10 +2,13 @@
 # Directories and filename patterns refer to your own VDIF recordings.
 # A pattern is two tokens, the prefix and suffix around a numeric index.
 # Use double quotes around a token that contains a space, or "" for either empty token.
+# An optional filename selects a single file within the station directory.
 station_a_directory =
+station_a_filename =
 station_a_pattern =
 station_a_channels =
 station_b_directory =
+station_b_filename =
 station_b_pattern =
 station_b_channels =
 file_numbers =
@@ -15,6 +18,9 @@ sample_rate_mhz =
 center_frequency_ghz =
 fft_size =
 time_range_s =
+# Set both fields for an explicit reference epoch, or leave both empty.
+reference_mjd =
+reference_second =
 integration_s =
 chunk_s =
 window =

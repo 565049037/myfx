@@ -1,6 +1,6 @@
 # myfx
 
-A two-station CUDA FX correlator for VDIF baseband recordings. It reads numbered station files, applies delay and fringe corrections, computes spectra and accumulates the cross- and autocorrelations into SWIN files.
+A two-station CUDA FX correlator for VDIF baseband recordings. It reads single or numbered station files, applies delay and fringe corrections, computes spectra and accumulates the cross- and autocorrelations into SWIN files.
 
 ## Build
 
@@ -25,9 +25,11 @@ Fill the local file before running the commands. The configuration accepts one `
 | Settings | Meaning |
 | --- | --- |
 | `station_a_directory`, `station_b_directory` | Location of each station's recording files |
+| `station_a_filename`, `station_b_filename` | Optional filename within each station's directory. When set, it selects a single input file for that station. |
 | `station_a_pattern`, `station_b_pattern` | Two space-separated tokens giving the prefix and suffix around the integer file index. Double-quote a token with spaces and use `""` for an empty token. Both stations should provide files for the same indices. |
 | `station_a_channels`, `station_b_channels` | Space-separated, zero-based channel indices in pairing order. Use the same number of indices for each station. |
-| `file_numbers`, `time_range_s` | Inclusive start/end file indices and the start/end interval in seconds relative to the input observation |
+| `file_numbers`, `time_range_s` | Inclusive start/end indices for numbered input and the processing interval in seconds relative to the reference epoch |
+| `reference_mjd`, `reference_second` | Optional reference epoch as an MJD day and seconds from its start. Set both together. If omitted, the correlator uses the later of the two station start times. |
 | `sample_rate_mhz`, `center_frequency_ghz`, `fft_size` | Sample rate, center frequency and FFT size |
 | `integration_s`, `chunk_s`, `output_file_duration_s` | Integration duration, maximum duration processed per batch and maximum duration per output file, all in seconds |
 | `window`, `quantization_correction` | Optional Boolean flags. Both default to false. When correction is enabled, supply the directory containing the correction matrices in `quantization_directory`. |
