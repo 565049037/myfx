@@ -9,6 +9,8 @@ namespace {
 const std::pair<const char*, const char*> legacy_keys[] = {
     {"vdif0文件路径：", "station_a_directory"},
     {"vdif1文件路径：", "station_b_directory"},
+    {"vdif0文件名：", "station_a_filename"},
+    {"vdif1文件名：", "station_b_filename"},
     {"vdif0文件名序号前缀和后缀：", "station_a_pattern"},
     {"vdif1文件名序号前缀和后缀：", "station_b_pattern"},
     {"vdif文件序号范围：", "file_numbers"},
@@ -20,6 +22,8 @@ const std::pair<const char*, const char*> legacy_keys[] = {
     {"单批计算最大时长：", "chunk_s"},
     {"FFT点数：", "fft_size"},
     {"时间范围(s)：", "time_range_s"},
+    {"reference_mjd:", "reference_mjd"},
+    {"reference_second:", "reference_second"},
     {"是否加窗：", "window"},
     {"是否量化补偿：", "quantization_correction"},
     {"量化补偿参数路径：", "quantization_directory"},
@@ -45,10 +49,20 @@ std::string directory(std::string value) {
 StationInput station(const InputFile& config, const std::string& name) {
     StationInput station;
     station.directory = directory(config.text_field(name + "_directory"));
-    std::istringstream tokens(config.required(name + "_pattern"));
-    if (!(tokens >> std::quoted(station.prefix) >> std::quoted(station.suffix)) ||
-        (!config.is_legacy() && !(tokens >> std::ws).eof()))
-        throw std::runtime_error("Expected a prefix and suffix for " + name + "_pattern");
+    const auto filename_key = name + "_filename";
+    if (!config.value(filename_key).empty()) {
+        station.filename = config.text_field(filename_key);
+        if (station.filename.size() >= 2 && station.filename.front() == '"' && station.filename.back() == '"')
+            station.filename = station.filename.substr(1, station.filename.size() - 2);
+        if (station.filename.empty() || station.filename == "." || station.filename == ".." ||
+            station.filename.find_first_of("/\\") != std::string::npos)
+            throw std::runtime_error("Expected a filename within the station directory for " + filename_key);
+    } else {
+        std::istringstream tokens(config.required(name + "_pattern"));
+        if (!(tokens >> std::quoted(station.prefix) >> std::quoted(station.suffix)) ||
+            (!config.is_legacy() && !(tokens >> std::ws).eof()))
+            throw std::runtime_error("Expected a prefix and suffix for " + name + "_pattern");
+    }
 
     station.channels = config.numbers<int>(name + "_channels");
     if (station.channels.empty() ||
@@ -148,12 +162,24 @@ RunInput read_input(const std::string& path) {
     if (!config.is_legacy() && run.a.channels.size() != run.b.channels.size())
         throw std::runtime_error("The station channel lists must have the same length");
 
-    const auto files = config.numbers<int>("file_numbers");
-    if (files.size() != 2 || files[0] < 0 || files[1] < files[0] ||
-        files[1] == std::numeric_limits<int>::max())
-        throw std::runtime_error("Expected an inclusive nonnegative range for file_numbers");
-    run.first_file = files[0];
-    run.last_file = files[1];
+    if (run.a.filename.empty() || run.b.filename.empty() || !config.value("file_numbers").empty()) {
+        const auto files = config.numbers<int>("file_numbers");
+        if (files.size() != 2 || files[0] < 0 || files[1] < files[0] ||
+            files[1] == std::numeric_limits<int>::max())
+            throw std::runtime_error("Expected an inclusive nonnegative range for file_numbers");
+        run.first_file = files[0];
+        run.last_file = files[1];
+    }
+
+    const bool has_mjd = !config.value("reference_mjd").empty();
+    const bool has_second = !config.value("reference_second").empty();
+    if (has_mjd != has_second)
+        throw std::runtime_error("reference_mjd and reference_second must be set together");
+    if (has_mjd) {
+        run.reference_mjd = config.number<int>("reference_mjd");
+        run.reference_second = config.number<double>("reference_second");
+        run.has_reference_time = true;
+    }
 
     const auto times = config.numbers<double>("time_range_s");
     if (times.size() != 2 || times[0] < 0 || times[1] <= times[0])

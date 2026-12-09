@@ -7,7 +7,6 @@
 #include <malloc.h>
 #include <vdifio.h>
 #include <stdbool.h>
-//#include <python3.8/Python.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <dirent.h>
@@ -19,7 +18,6 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sstream>
-#include <fstream>
 #include <algorithm>
 #include <future>
 #include <chrono>
@@ -46,6 +44,9 @@ struct setting {
     double start_time;//s 开始时间
     double calc_duration;//s 积分时间
     double duration;//总计算时长
+    bool has_ref_time=false;
+    int ref_mjd=0;
+    double ref_second=0.0;
     int channel_num;//要计算的通道个数
     std::vector<int> a0_channel;//要计算的通道
     std::vector<int> a1_channel;
@@ -71,9 +72,16 @@ struct VDIFAntennParams{
     std::string vdifprefix;//文件名前缀
     std::string vdifsuffix;
     int vdif_start;//起始文件序号
+    bool single_file=false;//是否直接指定单个文件名（单文件模式）
+    std::string single_file_name;//单文件模式下直接指定的完整文件名
     std::vector<std::string> vdifnamelist;//文件名列表
     int channel_index;//数据所在通道
     std::string antennaname;
+    int mjd=0;
+    double second=0.0;
+    double file_duration=0.0;
+    double total_duration=0.0;
+    int frame_num=0;
     double x;//台站坐标
     double y;
     double z;
@@ -182,7 +190,7 @@ static void ensure_dir_exists(const std::string& dir){
     }
     closedir(d);
 }
-
+/////////////////////////////////////////////////////////
 std::vector<double> read_csv_matrix_flat(const std::string& filename){
     std::vector<double> data;
     if(filename.empty()) return data;
@@ -261,6 +269,10 @@ static void input(const std::string& path) {
     obs.a1.dirname=run.b.directory;
     obs.a1.vdifprefix=run.b.prefix;
     obs.a1.vdifsuffix=run.b.suffix;
+    obs.a0.single_file=!run.a.filename.empty();
+    obs.a0.single_file_name=run.a.filename;
+    obs.a1.single_file=!run.b.filename.empty();
+    obs.a1.single_file_name=run.b.filename;
     obs.a0.vdif_start=run.first_file;
     obs.a1.vdif_start=run.first_file;
     obs.comm.vdif_num=run.last_file-run.first_file+1;
@@ -272,6 +284,9 @@ static void input(const std::string& path) {
     cfg.calc_duration=run.integration_s;
     cfg.maxmen_duration=run.chunk_s;
     cfg.nfft=run.fft_size;
+    cfg.has_ref_time=run.has_reference_time;
+    cfg.ref_mjd=run.reference_mjd;
+    cfg.ref_second=run.reference_second;
     cfg.start_time=run.start_s;
     cfg.duration=run.end_s-run.start_s;
     cfg.addwindow=run.window;
@@ -297,10 +312,71 @@ static void input(const std::string& path) {
 double quintic_fit(double *c, double t) {
     return c[0]+t*(c[1]+t*(c[2]+t*(c[3]+t*(c[4]+t*c[5]))));
 }
+
+int gcd_int(int a,int b){
+    while(b!=0){
+        int r=a%b;
+        a=b;
+        b=r;
+    }
+    return a<0?-a:a;
+}
+
+long floor_to_multiple(long value,long multiple){
+    if(multiple<=1) return value;
+    long rem=value%multiple;
+    if(rem<0) rem+=multiple;
+    return value-rem;
+}
+
+long byte_aligned_piece_start(long piece_start,int bits_per_time){
+    int bit_gcd=gcd_int(bits_per_time,8);
+    int sample_align=8/bit_gcd;
+    return floor_to_multiple(piece_start,sample_align);
+}
+void normalize_mjd_second(int *mjd,double *second){
+    while(*second>=86400.0){
+        *second-=86400.0;
+        (*mjd)++;
+    }
+    while(*second<0.0){
+        *second+=86400.0;
+        (*mjd)--;
+    }
+}
+
+double seconds_between(int mjd1,double second1,int mjd0,double second0){
+    normalize_mjd_second(&mjd1,&second1);
+    normalize_mjd_second(&mjd0,&second0);
+    return (double)(mjd1-mjd0)*86400.0 + (second1-second0);
+}
+
+double ref_to_ant_start_seconds(const VDIFAntennParams *va){
+    return seconds_between(obs.comm.mjd,obs.comm.second,va->mjd,va->second);
+}
+
+long samples_per_file(const VDIFAntennParams *va){
+    return (long)va->frame_num*obs.comm.frame_data_num;
+}
+
+double compute_total_duration(const VDIFAntennParams *va){
+    long long total_frames=0;
+    long frame_total_bytes=VDIF_HEADER_BYTES+obs.comm.frame_bytes;
+    for(size_t i=0;i<va->vdifnamelist.size();i++){
+        std::string filepath=va->dirname+va->vdifnamelist[i];
+        FILE *file=checked_fopen(filepath,"rb");
+        fseek(file,0,SEEK_END);
+        long file_size=ftell(file);
+        fclose(file);
+        total_frames+=file_size/frame_total_bytes;
+    }
+    return (double)total_frames*obs.comm.frame_data_num/obs.comm.sampleFreq;
+}
+
 //获取vdif基本信息
-void read_vdif_header(){
+void read_vdif_header_one(VDIFAntennParams *va,bool set_common){
     //打开文件并且检测大小
-    str_buf=obs.a0.dirname+obs.a0.vdifnamelist[0];
+    str_buf=va->dirname+va->vdifnamelist[0];
     FILE *file=checked_fopen(str_buf,"rb");
     fseek(file,0,SEEK_END);
     long file_size=ftell(file);
@@ -311,35 +387,89 @@ void read_vdif_header(){
         fclose(file);
         throw std::runtime_error("failed to read VDIF header from "+str_buf);
     }
-    obs.comm.nbit=getVDIFBitsPerSample(&header);
-    obs.comm.channel_num=getVDIFNumChannels(&header);
-    obs.comm.isComplex=getVDIFComplex(&header);
-    obs.comm.mjd=getVDIFFrameMJD(&header);
-    obs.comm.frame_bytes=getVDIFFrameBytes(&header)-VDIF_HEADER_BYTES;
-    int a=32/obs.comm.nbit>>obs.comm.isComplex;//字包含数据量
-    obs.comm.frame_data_num=(obs.comm.frame_bytes/4)*a/obs.comm.channel_num;//一帧单通道数据量
-    obs.comm.duration=(double)file_size*obs.comm.frame_data_num/(obs.comm.frame_bytes+VDIF_HEADER_BYTES)/obs.comm.sampleFreq;
-    obs.comm.second=(double)getVDIFFrameSecond(&header)+(double)getVDIFFrameNumber(&header)*obs.comm.frame_data_num/obs.comm.sampleFreq;
-    obs.comm.frame_num=file_size/(obs.comm.frame_bytes+VDIF_HEADER_BYTES);
+    int nbit=getVDIFBitsPerSample(&header);
+    int channel_num=getVDIFNumChannels(&header);
+    bool is_complex=getVDIFComplex(&header);
+    int frame_bytes=getVDIFFrameBytes(&header)-VDIF_HEADER_BYTES;
+    int a=32/nbit>>is_complex;//字包含数据量
+    int frame_data_num=(frame_bytes/4)*a/channel_num;//一帧单通道数据量
+    int frame_num=file_size/(frame_bytes+VDIF_HEADER_BYTES);
+    va->mjd=getVDIFFrameMJD(&header);
+    va->second=(double)getVDIFFrameSecond(&header)+(double)getVDIFFrameNumber(&header)*frame_data_num/obs.comm.sampleFreq;
+    normalize_mjd_second(&va->mjd,&va->second);
+    va->frame_num=frame_num;
+    va->file_duration=(double)frame_num*frame_data_num/obs.comm.sampleFreq;
+    if(set_common){
+        obs.comm.nbit=nbit;
+        obs.comm.channel_num=channel_num;
+        obs.comm.isComplex=is_complex;
+        obs.comm.frame_bytes=frame_bytes;
+        obs.comm.frame_data_num=frame_data_num;
+        obs.comm.duration=va->file_duration;
+        obs.comm.frame_num=frame_num;
+    }
+    else if(nbit!=obs.comm.nbit || channel_num!=obs.comm.channel_num ||
+            is_complex!=obs.comm.isComplex || frame_bytes!=obs.comm.frame_bytes ||
+            frame_data_num!=obs.comm.frame_data_num){
+        throw std::runtime_error("VDIF stream formats do not match");
+    }
     fclose(file);
+}
+
+void read_vdif_header(){
+    read_vdif_header_one(&obs.a0,true);
+    read_vdif_header_one(&obs.a1,false);
+    obs.a0.total_duration=compute_total_duration(&obs.a0);
+    obs.a1.total_duration=compute_total_duration(&obs.a1);
+    if(cfg.has_ref_time){
+        obs.comm.mjd=cfg.ref_mjd;
+        obs.comm.second=cfg.ref_second;
+        normalize_mjd_second(&obs.comm.mjd,&obs.comm.second);
+    }
+    else if(seconds_between(obs.a0.mjd,obs.a0.second,obs.a1.mjd,obs.a1.second)>=0.0){
+        obs.comm.mjd=obs.a0.mjd;
+        obs.comm.second=obs.a0.second;
+    }
+    else{
+        obs.comm.mjd=obs.a1.mjd;
+        obs.comm.second=obs.a1.second;
+    }
 }
 //预读取vdif文件
 void read_vdif(struct VDIFAntennParams *va,double start_time,double duration,double *read_start_time){
-    long piece_start=llround((start_time+quintic_fit(va->d_coeff,start_time))*obs.comm.sampleFreq);
-    *read_start_time=piece_start/obs.comm.sampleFreq;
-    long piece_end=llround((start_time+duration+quintic_fit(va->d_coeff,start_time+duration))*obs.comm.sampleFreq);
-    long piece_num=piece_end-piece_start;//总共读取片数
-    int file_n=piece_start/obs.comm.sampleFreq/obs.comm.duration;//起始文件序号
-    long file_piece_num=llround(obs.comm.duration*obs.comm.sampleFreq);
-    long file_piece_start=piece_start-file_n*file_piece_num;//起始片
     int sample_component_num=obs.comm.channel_num<<obs.comm.isComplex;
     int bits_per_time=obs.comm.nbit*sample_component_num;
+    double ref_to_ant=ref_to_ant_start_seconds(va);
+    double ant_start_time=ref_to_ant+start_time;
+    long piece_start=llround((ant_start_time+quintic_fit(va->d_coeff,start_time))*obs.comm.sampleFreq);
+    piece_start=byte_aligned_piece_start(piece_start,bits_per_time);
+    *read_start_time=piece_start/obs.comm.sampleFreq-ref_to_ant;
+    long piece_end=llround((ant_start_time+duration+quintic_fit(va->d_coeff,start_time+duration))*obs.comm.sampleFreq);
+    if(piece_start<0 || piece_end<=piece_start){
+        std::ostringstream oss;
+        oss<<"invalid VDIF read range for "<<va->dirname
+           <<" start="<<start_time<<" duration="<<duration
+           <<" ref_to_ant="<<ref_to_ant
+           <<" piece_start="<<piece_start<<" piece_end="<<piece_end;
+        throw std::runtime_error(oss.str());
+    }
+    long piece_num=piece_end-piece_start;//总共读取片数
+    long file_piece_num=samples_per_file(va);
+    int file_n=piece_start/file_piece_num;//起始文件序号
+    long file_piece_start=piece_start-file_n*file_piece_num;//起始片
     signed char *addr=va->data;
     long read_piece_num;
     thread_local FILE *cached_file=NULL;
     thread_local std::string cached_path;
-    // 一片包含同一时刻各通道的样本。
+    //printf("读取总片数:%ld ",piece_num);//一片为同一时刻所有通道包含的数据
     while(piece_num>0){
+        //printf("#文件%d 起始片:%ld ",file_n,file_piece_start);
+        if(file_n<0 || file_n>=(int)va->vdifnamelist.size()){
+            std::ostringstream oss;
+            oss<<"VDIF read outside file list: file index "<<file_n
+               <<" for "<<va->dirname<<" at start "<<start_time;
+            throw std::runtime_error(oss.str());
+        }
         std::string filepath=va->dirname+va->vdifnamelist[file_n];
         if(cached_file==NULL || cached_path!=filepath){
             if(cached_file!=NULL) fclose(cached_file);
@@ -413,6 +543,7 @@ void read_vdif(struct VDIFAntennParams *va,double start_time,double duration,dou
         file_n++;
 #endif
     }
+    //printf("\n");
 }
 void read_vdif_data(struct VDIFAntennParams *va,long start_data,int data_num,cufftDoubleComplex *data){
     static const double lut2bit[4]={-3.0,-1.0,1.0,3.0};
@@ -563,7 +694,7 @@ __global__ void fringe_stop(cufftDoubleComplex *data,int data_num,int nfft,doubl
 __global__ void corr_mul(cufftDoubleComplex *fft0,cufftDoubleComplex *fft1,int data_num,cufftDoubleComplex *fft_c){
     int idx=blockIdx.x*blockDim.x+threadIdx.x;
     if(idx<data_num)
-        fft_c[idx]=cuCmul(fft1[idx],cuConj(fft0[idx]));
+        fft_c[idx]=cuCmul(fft0[idx],cuConj(fft1[idx]));
 }
 //累加(未优化为规约求和)
 __global__ void sum(cufftDoubleComplex *data,int nfft,long fft_num){
@@ -605,13 +736,16 @@ __global__ void sum_stage2(cufftDoubleComplex *partial,cufftDoubleComplex *out,i
 __global__ void phase_correction_kernel(cufftDoubleComplex* spectrum, int n) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < n) {
-        // 以第 0 个频点的相位为参考。
+        // 1. 获取参考点（假设是第0个元素）的相位
+        // 注意：实际应用中通常先由一个线程读取 spectrum[0] 存入 shared memory
         double phi_ref = atan2(cuCimag(spectrum[0]), cuCreal(spectrum[0]));
 
+        // 2. 计算当前频点的相位旋转因子 e^(-j * phi_ref)
         double sin_val, cos_val;
-        sincos(-phi_ref, &sin_val, &cos_val);
+        sincos(-phi_ref, &sin_val, &cos_val); // 使用硬件加速的三角函数
         cuDoubleComplex rot = make_cuDoubleComplex(cos_val, sin_val);
 
+        // 3. 执行复数乘法：Z_new = Z * rot
         spectrum[idx] = cuCmul(spectrum[idx], rot);
     }
 }
@@ -633,12 +767,14 @@ std::vector<double> apply_window(const std::vector<double>& signal, const std::v
     size_t N = signal.size();
     std::vector<double> signal_windowed(N);
     for (size_t i = 0; i < N; ++i) {
-        signal_windowed[i] = signal[i] * window[i];
+        signal_windowed[i] = signal[i] * window[i]; // 核心：逐点相乘
     }
     return signal_windowed;
 }
-// FFT 计划和主机缓冲区
-cufftHandle plan0,plan1;
+////////////////////////////
+cufftHandle plan0=0,plan1=0;
+long fft_plan_batch=0;
+long gpu_fft_capacity=0;
 std::vector<cufftDoubleComplex> spec_xc,spec_ac0,spec_ac1;
 std::vector<cufftDoubleComplex> spec_xc_alt,spec_ac0_alt,spec_ac1_alt;
 std::vector<cufftDoubleComplex> spec_xc_sum,spec_ac0_sum,spec_ac1_sum;
@@ -670,6 +806,18 @@ double *d_delay0_alt,*d_delay1_alt;
 long *d_sample0_alt,*d_sample1_alt;
 double *d_win;
 __device__ double d_dr_coeff0[6],d_dr_coeff1[6];
+
+void ensure_fft_plans(long fft_num){
+    if(fft_num<=0) throw std::runtime_error("invalid FFT batch size");
+    if(fft_plan_batch==fft_num) return;
+    if(plan0) CHECK_CUFFT(cufftDestroy(plan0));
+    if(plan1) CHECK_CUFFT(cufftDestroy(plan1));
+    plan0=0;
+    plan1=0;
+    CHECK_CUFFT(cufftPlan1d(&plan0,cfg.nfft,CUFFT_Z2Z,fft_num));
+    CHECK_CUFFT(cufftPlan1d(&plan1,cfg.nfft,CUFFT_Z2Z,fft_num));
+    fft_plan_batch=fft_num;
+}
 //一次积分计算
 void calc_cpu(double read_start_time0,double read_start_time1,double start_time,long fft_num,
               long *sample0_buf=NULL,long *sample1_buf=NULL,double *frac0_buf=NULL,double *frac1_buf=NULL,
@@ -765,8 +913,10 @@ void upload_gpu_chunk(long fft_num,signed char *raw0=NULL,signed char *raw1=NULL
     CHECK_CUDA(cudaEventRecord(cur_h2d0_done,stream_h2d0));
     CHECK_CUDA(cudaEventRecord(cur_h2d1_done,stream_h2d1));
 }
-void calc_gpu_ready(long fft_num,int dev_buf=0){
+void calc_gpu_ready(long fft_num,int dev_buf=0,
+                    bool retain_individual=false){
     long data_num=fft_num*cfg.nfft;
+    ensure_fft_plans(fft_num);
     long *cur_d_sample0=(dev_buf==0)?d_sample0:d_sample0_alt;
     long *cur_d_sample1=(dev_buf==0)?d_sample1:d_sample1_alt;
     double *cur_d_frac0=(dev_buf==0)?d_frac0:d_frac0_alt;
@@ -831,6 +981,14 @@ void calc_gpu_ready(long fft_num,int dev_buf=0){
     corr_mul<<<grid_size,block_size,0,stream_ac0>>>(cur_d_time0,cur_d_time0,data_num,cur_d_spec_ac0);
     corr_mul<<<grid_size,block_size,0,stream_ac1>>>(cur_d_time1,cur_d_time1,data_num,cur_d_spec_ac1);
     CHECK_CUDA(cudaGetLastError());
+    // 短积分批处理保留每个FFT的独立频谱；长积分仍走原有的GPU累加。
+    if(retain_individual){
+        CHECK_CUDA(cudaEventRecord(cur_xc_done,stream_xc));
+        CHECK_CUDA(cudaEventRecord(cur_ac0_done,stream_ac0));
+        CHECK_CUDA(cudaEventRecord(cur_ac1_done,stream_ac1));
+        return;
+    }
+
     //累加
     grid_size=(cfg.nfft+block_size-1)/block_size;
     int sum_tile_num=256;
@@ -843,6 +1001,7 @@ void calc_gpu_ready(long fft_num,int dev_buf=0){
     sum_stage2<<<grid_size,block_size,0,stream_ac0>>>(cur_d_part_ac0,cur_d_spec_ac0,cfg.nfft,partial_num);
     sum_stage2<<<grid_size,block_size,0,stream_ac1>>>(cur_d_part_ac1,cur_d_spec_ac1,cfg.nfft,partial_num);
     CHECK_CUDA(cudaGetLastError());
+    //phase_correction_kernel<<<grid_size,block_size,0,stream_xc>>>(d_spec_xc,cfg.nfft);
     //返回数据并调换正负域位置
     static int nfft_half=cfg.nfft/2;
     static int nfft_half_sizeof_cufftDoubleComplex=nfft_half*sizeof(cufftDoubleComplex);
@@ -1055,7 +1214,87 @@ void write_channel_swin(int ch,double mid_time,long total_fft_num,
         spec_ac1[i].x=sum_ac1[off+i].x*scale;
         spec_ac1[i].y=sum_ac1[off+i].y*scale;
     }
+    if(cfg.addwindow){
+        for(int i=0;i<cfg.nfft;i++){
+            spec_xc[i].x*=4.1; spec_xc[i].y*=4.1;
+            spec_ac0[i].x*=4.1; spec_ac0[i].y*=4.1;
+            spec_ac1[i].x*=4.1; spec_ac1[i].y*=4.1;
+        }
+    }
+
     apply_quant_correction(ch);
+    swin_h.freq_index=ch;
+    swin_h.u=quintic_fit(obs.comm.u_coeff,mid_time);
+    swin_h.v=quintic_fit(obs.comm.v_coeff,mid_time);
+    swin_h.w=quintic_fit(obs.comm.w_coeff,mid_time);
+    swin_h.baseline_num=258;
+    write_swin(spec_xc.data());
+    swin_h.u=0; swin_h.v=0; swin_h.w=0;
+    swin_h.baseline_num=257;
+    write_swin(spec_ac0.data());
+    swin_h.baseline_num=514;
+    write_swin(spec_ac1.data());
+}
+
+static void copy_individual_spectra(int buf_idx,long first_fft,long fft_count,
+                                    std::vector<cufftDoubleComplex>& xc,
+                                    std::vector<cufftDoubleComplex>& ac0,
+                                    std::vector<cufftDoubleComplex>& ac1){
+    if(first_fft<0 || fft_count<=0 || first_fft+fft_count>gpu_fft_capacity)
+        throw std::runtime_error("individual spectrum copy outside GPU batch");
+    size_t count=(size_t)fft_count*(size_t)cfg.nfft;
+    size_t bytes=count*sizeof(cufftDoubleComplex);
+    cufftDoubleComplex *src_xc=(buf_idx==0)?d_spec_xc:d_spec_xc_alt;
+    cufftDoubleComplex *src_ac0=(buf_idx==0)?d_spec_ac0:d_spec_ac0_alt;
+    cufftDoubleComplex *src_ac1=(buf_idx==0)?d_spec_ac1:d_spec_ac1_alt;
+    xc.resize(count);
+    ac0.resize(count);
+    ac1.resize(count);
+    CHECK_CUDA(cudaMemcpy(xc.data(),src_xc+(size_t)first_fft*cfg.nfft,bytes,cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(ac0.data(),src_ac0+(size_t)first_fft*cfg.nfft,bytes,cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(ac1.data(),src_ac1+(size_t)first_fft*cfg.nfft,bytes,cudaMemcpyDeviceToHost));
+}
+
+static void set_swin_time(double mid_time){
+    swin_h.mjd=obs.comm.mjd;
+    swin_h.second=obs.comm.second+mid_time;
+    while(swin_h.second>=86400){
+        swin_h.second-=86400;
+        swin_h.mjd+=1;
+    }
+}
+
+// Write one integration assembled from its unaveraged FFT spectra.
+static void write_individual_channel_swin(int ch,double mid_time,
+                                          const cufftDoubleComplex *xc,
+                                          const cufftDoubleComplex *ac0,
+                                          const cufftDoubleComplex *ac1,
+                                          long fft_per_integration){
+    double scale=1.0/fft_per_integration/cfg.nfft/cfg.nfft;
+    int half=cfg.nfft/2;
+    for(int i=0;i<cfg.nfft;i++){
+        int src=(i+half)%cfg.nfft;
+        cufftDoubleComplex sum_xc={0,0},sum_ac0={0,0},sum_ac1={0,0};
+        for(long fft=0;fft<fft_per_integration;fft++){
+            long offset=fft*cfg.nfft+src;
+            sum_xc.x+=xc[offset].x; sum_xc.y+=xc[offset].y;
+            sum_ac0.x+=ac0[offset].x; sum_ac0.y+=ac0[offset].y;
+            sum_ac1.x+=ac1[offset].x; sum_ac1.y+=ac1[offset].y;
+        }
+        spec_xc[i].x=sum_xc.x*scale;
+        spec_xc[i].y=sum_xc.y*scale;
+        spec_ac0[i].x=sum_ac0.x*scale;
+        spec_ac0[i].y=sum_ac0.y*scale;
+        spec_ac1[i].x=sum_ac1.x*scale;
+        spec_ac1[i].y=sum_ac1.y*scale;
+    }
+    if(cfg.addwindow){
+        for(int i=0;i<cfg.nfft;i++){
+            spec_xc[i].x*=4.1; spec_xc[i].y*=4.1;
+            spec_ac0[i].x*=4.1; spec_ac0[i].y*=4.1;
+            spec_ac1[i].x*=4.1; spec_ac1[i].y*=4.1;
+        }
+    }
 
     swin_h.freq_index=ch;
     swin_h.u=quintic_fit(obs.comm.u_coeff,mid_time);
@@ -1079,12 +1318,7 @@ void run1_fixed(double start_time,double duration,double swin_mid_time=-1.0){
     double mid_time=(swin_mid_time>=0.0)?swin_mid_time:(start_time+duration/2);
     printf("relative start:%f duration:%f\n",start_time,duration);
 
-    swin_h.mjd=obs.comm.mjd;
-    swin_h.second=obs.comm.second+mid_time;
-    while(swin_h.second>=86400){
-        swin_h.second-=86400;
-        swin_h.mjd+=1;
-    }
+    set_swin_time(mid_time);
 
     signed char *raw0_main=obs.a0.data;
     signed char *raw1_main=obs.a1.data;
@@ -1169,7 +1403,7 @@ void run1_fixed(double start_time,double duration,double swin_mid_time=-1.0){
     printf("\ntime:%fs (read:%fs calc:%fs)\n",now_sec()-run_time_start,read_time,calc_time);
 }
 
-void run_pipeline(double start_time,double duration){
+void run_pipeline_legacy(double start_time,double duration){
     double t=start_time;
     double left=duration;
     while(left>EPS){
@@ -1190,6 +1424,78 @@ void run_pipeline(double start_time,double duration){
         t+=nominal_integ;
         left-=nominal_integ;
     }
+}
+
+static long individual_batch_fft_limit(){
+    // Use the same GPU-batch duration as long integrations. gpu_fft_capacity
+    // is reduced earlier only when device memory cannot hold the requested batch.
+    return gpu_fft_capacity;
+}
+
+static bool run_short_integrations_batched(double start_time,double duration,long fft_per_integration){
+    const double integration_duration=fft_per_integration*cfg.fft_duration;
+    const double tolerance=0.25*cfg.fft_duration;
+    if(fft_per_integration<=0 ||
+       fabs(cfg.calc_duration-integration_duration)>tolerance ||
+       start_time<obs.comm.s_time-tolerance ||
+       start_time+duration>obs.comm.e_time+tolerance ||
+       cfg.channel_num!=1) return false;
+
+    long batch_fft_limit=individual_batch_fft_limit();
+    if(batch_fft_limit<fft_per_integration) return false;
+
+    long outputs_per_batch=std::max(1L,batch_fft_limit/fft_per_integration);
+    long full_outputs=(long)floor((duration+tolerance)/integration_duration);
+    if(full_outputs<=0) return false;
+
+    printf("short-integration batch mode: %ld FFT/integration, up to %ld integrations/batch\n",
+           fft_per_integration,outputs_per_batch);
+
+    double t=start_time;
+    long outputs_left=full_outputs;
+    while(outputs_left>0){
+        long output_count=std::min(outputs_left,outputs_per_batch);
+        long batch_fft=output_count*fft_per_integration;
+        double batch_duration=batch_fft*cfg.fft_duration;
+        ChunkJob job={};
+        double read_time=0.0;
+        if(!prepare_chunk_host(&job,t,batch_duration,0,obs.a0.data,obs.a1.data,
+                               &read_time,&obs.a0,&obs.a1) || job.fft_num!=batch_fft){
+            throw std::runtime_error("failed to prepare complete short-integration batch");
+        }
+
+        upload_prepared_chunk(&job,obs.a0.data,obs.a1.data);
+        obs.a0.channel_index=cfg.a0_channel[0];
+        obs.a1.channel_index=cfg.a1_channel[0];
+        calc_gpu_ready(job.fft_num,job.buf_idx,true);
+        sync_result(job.buf_idx);
+
+        std::vector<cufftDoubleComplex> output_xc,output_ac0,output_ac1;
+        for(long output=0;output<output_count;output++){
+            double mid_time=t+(output+0.5)*integration_duration;
+            set_swin_time(mid_time);
+            copy_individual_spectra(job.buf_idx,output*fft_per_integration,
+                                    fft_per_integration,output_xc,output_ac0,output_ac1);
+            write_individual_channel_swin(0,mid_time,output_xc.data(),
+                output_ac0.data(),output_ac1.data(),fft_per_integration);
+        }
+
+        printf("\rshort batch: start=%f duration=%f outputs=%ld",t,batch_duration,output_count);
+        fflush(stdout);
+        t+=batch_duration;
+        outputs_left-=output_count;
+    }
+    printf("\n");
+
+    double remaining=duration-full_outputs*integration_duration;
+    if(remaining>cfg.fft_duration) run_pipeline_legacy(t,remaining);
+    return true;
+}
+
+void run_pipeline(double start_time,double duration){
+    long fft_per_integration=(long)floor(cfg.calc_duration/cfg.fft_duration+1.0e-12);
+    if(run_short_integrations_batched(start_time,duration,fft_per_integration)) return;
+    run_pipeline_legacy(start_time,duration);
 }
 int seekfile(DIR *dir,std::string& str){
     struct dirent *entry;
@@ -1248,7 +1554,7 @@ void get_filenamelist(DIR *dir, struct VDIFAntennParams *va){
         throw std::runtime_error(oss.str());
     }
 }
-
+/////////////////////////////////////////////////////////
 static void print_usage() {
     puts("Usage: myfx_gpu [--batch | --check-config] CONFIG");
     puts("A positional configuration runs with confirmation. The local default is input.txt.");
@@ -1272,7 +1578,6 @@ int main(int argc, char *argv[]){
     }
     const std::string inputfilename=(batch || check_only)?argv[2]:first_arg;
     int i,j;
-    FILE *file=NULL;
 load_configuration:
     input(inputfilename);
     if(check_only){
@@ -1281,22 +1586,33 @@ load_configuration:
     }
     puts("Configuration loaded.");
     ////初始化
+    //备用
     cfg.channel_num=(int)std::min(cfg.a0_channel.size(),cfg.a1_channel.size());
     if(cfg.channel_num<=0) throw std::runtime_error("no valid channel pairs configured");
     cfg.fft_duration=(double)cfg.nfft/obs.comm.sampleFreq;
     validate_quant_corr_matrices();
     //生成文件索引表
     DIR *dir0,*dir1;
-    if ((dir0=opendir(obs.a0.dirname.c_str()))==NULL||(dir1=opendir(obs.a1.dirname.c_str()))==NULL) {
-        if(dir0!=NULL) closedir(dir0);
-        throw std::runtime_error("cannot open the configured recording directories");
-    }
     obs.a0.vdifnamelist.clear();
     obs.a1.vdifnamelist.clear();
-    get_filenamelist(dir0,&obs.a0);
-    get_filenamelist(dir1,&obs.a1);
-    closedir(dir0);
-    closedir(dir1);
+    if(obs.a0.single_file){
+        obs.a0.vdifnamelist.push_back(obs.a0.single_file_name);
+    }else{
+        if((dir0=opendir(obs.a0.dirname.c_str()))==NULL){
+            throw std::runtime_error("cannot open station A recording directory");
+        }
+        get_filenamelist(dir0,&obs.a0);
+        closedir(dir0);
+    }
+    if(obs.a1.single_file){
+        obs.a1.vdifnamelist.push_back(obs.a1.single_file_name);
+    }else{
+        if((dir1=opendir(obs.a1.dirname.c_str()))==NULL){
+            throw std::runtime_error("cannot open station B recording directory");
+        }
+        get_filenamelist(dir1,&obs.a1);
+        closedir(dir1);
+    }
     obs.comm.vdif_num=(int)std::min(obs.a0.vdifnamelist.size(),obs.a1.vdifnamelist.size());
     if(obs.comm.vdif_num<=0) throw std::runtime_error("no matched VDIF file pairs");
     obs.a0.vdifnamelist.resize(obs.comm.vdif_num);
@@ -1305,19 +1621,16 @@ load_configuration:
     read_vdif_header();
     //时延补偿后文件实际有效计算时间范围
     double fft_time=(double)cfg.nfft/obs.comm.sampleFreq;
-    double vdif_duration=(obs.comm.vdif_num-1)*obs.comm.duration;
-    file=checked_fopen(obs.a0.dirname+obs.a0.vdifnamelist[obs.comm.vdif_num-1],"rb");//最后一个文件大小不一致单独处理
-    fseek(file,0,SEEK_END);
-    vdif_duration+=(double)ftell(file)*obs.comm.frame_data_num/(obs.comm.frame_bytes+VDIF_HEADER_BYTES)/obs.comm.sampleFreq;
-    fclose(file);
-    double s_time0=quintic_fit(obs.a0.d_coeff,0);
-    double e_time0=vdif_duration+quintic_fit(obs.a0.d_coeff,vdif_duration);
-    double s_time1=quintic_fit(obs.a1.d_coeff,0);
-    double e_time1=vdif_duration+quintic_fit(obs.a1.d_coeff,vdif_duration);
-    if((s_time0<0)||(s_time1<0))obs.comm.s_time=(s_time0<s_time1)?(-s_time0):(-s_time1);
-    else obs.comm.s_time=0;
-    if((e_time0>vdif_duration)||(e_time1>vdif_duration))obs.comm.e_time=vdif_duration-((e_time0>e_time1)?(e_time0-vdif_duration):(e_time1-vdif_duration));
-    else obs.comm.e_time=vdif_duration;
+    double ref_to_a0=ref_to_ant_start_seconds(&obs.a0);
+    double ref_to_a1=ref_to_ant_start_seconds(&obs.a1);
+    double s_time0=-ref_to_a0-quintic_fit(obs.a0.d_coeff,0.0);
+    double s_time1=-ref_to_a1-quintic_fit(obs.a1.d_coeff,0.0);
+    double e_time0=obs.a0.total_duration-ref_to_a0-
+                   quintic_fit(obs.a0.d_coeff,obs.a0.total_duration-ref_to_a0);
+    double e_time1=obs.a1.total_duration-ref_to_a1-
+                   quintic_fit(obs.a1.d_coeff,obs.a1.total_duration-ref_to_a1);
+    obs.comm.s_time=std::max(0.0,std::max(s_time0,s_time1));
+    obs.comm.e_time=std::min(e_time0,e_time1);
     //时长修正为积分时长倍数
     if(cfg.start_time+cfg.calc_duration<obs.comm.s_time)cfg.start_time=floor(obs.comm.s_time/cfg.calc_duration)*cfg.calc_duration;
     if(cfg.start_time+cfg.duration>obs.comm.e_time)cfg.duration=obs.comm.e_time-cfg.start_time;
@@ -1331,14 +1644,24 @@ load_configuration:
     printf("\n");
 
     printf("配置预览\n");
-    printf("起始文件序号：%d %d 文件数：%dx2\n",obs.a0.vdif_start,obs.a1.vdif_start,obs.comm.vdif_num);
+    if(obs.a0.single_file||obs.a1.single_file){
+        if(obs.a0.single_file) printf("vdif0单文件模式：%s\n",obs.a0.single_file_name.c_str());
+        if(obs.a1.single_file) printf("vdif1单文件模式：%s\n",obs.a1.single_file_name.c_str());
+        printf("文件数：%dx2\n",obs.comm.vdif_num);
+    }else{
+        printf("起始文件序号：%d %d 文件数：%dx2\n",obs.a0.vdif_start,obs.a1.vdif_start,obs.comm.vdif_num);
+    }
     printf("数据总有效时间(s)：%f~%f\n",obs.comm.s_time,obs.comm.e_time);
     printf("单帧数据字节数：%d\n",obs.comm.frame_bytes);
     printf("实数/复数：%s\n",obs.comm.isComplex?"复数":"实数");
     printf("量化位数：%d\n",obs.comm.nbit);
     printf("通道数：%d\n",obs.comm.channel_num);
     printf("采样率(Hz)：%f\n",obs.comm.sampleFreq);
-    printf("vdif起始时刻：mjd:%d sec:%f\n",obs.comm.mjd,obs.comm.second);
+    printf("参考起始时刻：mjd:%d sec:%f\n",obs.comm.mjd,obs.comm.second);
+    printf("vdif0起始时刻：mjd:%d sec:%f ref_offset:%f total:%f\n",
+           obs.a0.mjd,obs.a0.second,ref_to_ant_start_seconds(&obs.a0),obs.a0.total_duration);
+    printf("vdif1起始时刻：mjd:%d sec:%f ref_offset:%f total:%f\n",
+           obs.a1.mjd,obs.a1.second,ref_to_ant_start_seconds(&obs.a1),obs.a1.total_duration);
     printf("\n");
 
     printf("vdif0通道序号：");
@@ -1425,6 +1748,7 @@ load_configuration:
         printf("GPU memory limited single-batch duration to %f s (%ld FFTs)\n",d,fft_num);
     }
     if(fft_num<=0) throw std::runtime_error("invalid FFT chunk size");
+    gpu_fft_capacity=fft_num;
     int max_sum_partial_num=(fft_num+255)/256;
 
     sample0.resize(fft_num);
@@ -1512,8 +1836,6 @@ load_configuration:
     CHECK_CUDA(cudaMalloc(&d_part_ac0_alt,(long)max_sum_partial_num*cfg.nfft*sizeof(cufftDoubleComplex)));
     CHECK_CUDA(cudaMalloc(&d_part_ac1_alt,(long)max_sum_partial_num*cfg.nfft*sizeof(cufftDoubleComplex)));
     CHECK_CUDA(cudaMemcpy(d_win,win.data(),cfg.nfft*sizeof(double),cudaMemcpyHostToDevice));
-    CHECK_CUFFT(cufftPlan1d(&plan0,cfg.nfft,CUFFT_Z2Z, fft_num));
-    CHECK_CUFFT(cufftPlan1d(&plan1,cfg.nfft,CUFFT_Z2Z, fft_num));
     ensure_dir_exists(swout.dir);
     
     ////运行
@@ -1541,8 +1863,8 @@ load_configuration:
     cudaFreeHost(obs.a0.data);
     cudaFreeHost(raw1_alt);
     cudaFreeHost(raw0_alt);
-    cufftDestroy(plan1);
-    cufftDestroy(plan0);
+    if(plan1) cufftDestroy(plan1);
+    if(plan0) cufftDestroy(plan0);
     cudaStreamDestroy(stream0);
     cudaStreamDestroy(stream1);
     cudaStreamDestroy(stream_xc);

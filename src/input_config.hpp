@@ -20,6 +20,7 @@ namespace myfx {
 
 struct StationInput {
     std::string directory;
+    std::string filename;
     std::string prefix;
     std::string suffix;
     std::vector<int> channels;
@@ -32,6 +33,9 @@ struct RunInput {
     StationInput a, b;
     int first_file, last_file, fft_size;
     double sample_rate_mhz, center_frequency_ghz;
+    bool has_reference_time = false;
+    int reference_mjd = 0;
+    double reference_second = 0;
     double start_s, end_s, integration_s, chunk_s;
     bool window, quantization_correction;
     std::string quantization_directory, output_directory, output_prefix;
